@@ -14,15 +14,18 @@ OUT_DIR/
 All LAMMPS files are in LJ units; thermo column v_TK is T in K.
 """
 
+import argparse
 import math
 import os
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 import numpy as np
 from scipy.interpolate import UnivariateSpline
 
 # -- LAMMPS ----------------------------------------------------------------
-LAMMPS_BIN = os.path.abspath("../../build/lmp")
+LAMMPS_BIN = os.environ.get("LAMMPS_BIN", os.path.abspath("../../build/lmp_mpi"))
 N_MPI      = 2
 
 # -- Starting configuration (real units) ----------------------------------
@@ -399,43 +402,25 @@ def _print_log(log_file):
                 print(f"  {s}")
 
 
-def read_density_profile(profile_file):
-    """fix ave/chunk file -> (bin centers A, time-averaged density)"""
-    x_list   = []
-    rho_list = []
-
+def density_samples(profile_file):
+    """Yield timestep, bin centers in Angstrom and oxygen counts from fix ave/chunk."""
     with open(profile_file) as f:
-        lines = f.readlines()
-
-    i = 0
-    while i < len(lines):
-        line = lines[i].strip()
-        if not line or line.startswith("#"):
-            i += 1
-            continue
-        parts = line.split()
-        if len(parts) == 3:   # block header
-            try:
-                n_chunks = int(parts[1])
-            except ValueError:
-                i += 1
+        for line in f:
+            if line.startswith("#") or not line.strip():
                 continue
-            x_blk, rho_blk = [], []
-            for _ in range(n_chunks):
-                i += 1
-                row = lines[i].split()
-                x_blk.append(float(row[1]))
-                rho_blk.append(float(row[3]))
-            x_list.append(x_blk)
-            rho_list.append(rho_blk)
-        i += 1
+            step, bins, _ = line.split()
+            rows = np.loadtxt(f, max_rows=int(bins), usecols=(1, 3), ndmin=2)
+            if len(rows) != int(bins):
+                raise ValueError(f"Incomplete density profile at step {step} in {profile_file}")
+            yield int(step), rows[:, 0] * sigma_u, rows[:, 1]
 
-    if not x_list:
+
+def read_density_profile(profile_file):
+    """Return bin centers and mean oxygen counts for the TD force update."""
+    samples = list(density_samples(profile_file))
+    if not samples:
         sys.exit(f"No data in {profile_file}")
-
-    x_abs   = np.array(x_list[0]) * sigma_u
-    rho_avg = np.mean(np.array(rho_list), axis=0)
-    return x_abs, rho_avg
+    return samples[0][1], np.mean([counts for _, _, counts in samples], axis=0)
 
 
 def compute_ndp(x_abs, rho_avg):
@@ -577,5 +562,55 @@ def main():
     print(f"\nDone. Final restart: {prev_restart}")
 
 
+def plot_density(directory):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    # Count the shared timestep at an iteration boundary only once.
+    edges = np.append(np.arange(0, Lx, nden_bin), Lx)
+    counts = np.zeros(len(edges) - 1)
+    steps = set()
+    for profile in sorted(Path(directory).glob("iter_*/nden_profile.out")):
+        for step, _, sample in density_samples(profile):
+            if step not in steps:
+                counts += sample
+                steps.add(step)
+    if not steps:
+        sys.exit(f"No density samples in {directory}")
+
+    # The last bin spans only the remaining fraction of the open box.
+    density = counts / (len(steps) * Ly * Lz * np.diff(edges))
+    x = (edges[1:] + edges[:-1]) / 2
+    fig, ax = plt.subplots(figsize=(10, 4.6), layout="constrained")
+    for left, right in [(0, buffer_w), (Lx - buffer_w, Lx)]:
+        ax.axvspan(left, right, color="#e2edf6")
+        ax.text((left + right) / 2, 0.94, "Buffer", transform=ax.get_xaxis_transform(),
+                ha="center", color="#385775")
+    ax.axvspan(x_ATc - x_ATwB, x_ATc + x_ATwB, color="#d7f0e5")
+    ax.text(x_ATc, 0.94, "Atomistic", transform=ax.get_xaxis_transform(), ha="center", color="#155f4c")
+    ax.plot(x, density, color="#154967", linewidth=1.6)
+    ax.set(xlim=(0, Lx), ylim=(0, 1.2 * density.max()),
+           xlabel=r"Position along x ($\mathrm{\AA}$)",
+           ylabel=r"Oxygen number density ($\mathrm{\AA}^{-3}$)")
+    ax.set_title(f"SWINGER-OBMD   |   Steps {min(steps):,} to {max(steps):,}   |   "
+                 f"{len(steps):,} samples", loc="left", pad=12)
+    ax.grid(axis="y", alpha=0.3)
+    ax.spines[["top", "right"]].set_visible(False)
+    output = Path(directory) / "density.png"
+    fig.savefig(output, dpi=160)
+    plt.close(fig)
+    print(f"Density profile: {output.resolve()}")
+
+
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--smoke", action="store_true", help="run two 200-step iterations")
+    parser.add_argument("--plot", action="store_true", help="save the oxygen density profile")
+    args = parser.parse_args()
+    if args.smoke:
+        total_steps, tdf_interval = 400, 200
+        OUT_DIR = tempfile.mkdtemp(prefix="obmd-", dir=os.path.dirname(LAMMPS_BIN))
     main()
+    if args.plot:
+        plot_density(OUT_DIR)
