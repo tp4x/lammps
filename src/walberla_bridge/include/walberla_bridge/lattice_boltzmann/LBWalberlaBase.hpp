@@ -35,6 +35,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -44,6 +45,23 @@
 class LBWalberlaBase : public LatticeModel {
 public:
   ~LBWalberlaBase() override = default;
+
+  // Keep the original defaults for callers without an explicit coupling setup.
+  struct CouplingOptions {
+    bool post_stream = std::getenv("MULTIXSCALE_POST_STREAM") != nullptr;
+    bool second_order = std::getenv("MULTIXSCALE_SECOND_ORDER_FACE") != nullptr;
+    bool tapered = std::getenv("MULTIXSCALE_TAPERED_FACE_RELAXATION") != nullptr;
+    bool wide_left = std::getenv("MULTIXSCALE_WIDE_LEFT_FACE_RELAXATION") != nullptr;
+    bool onsite_inlet = std::getenv("MULTIXSCALE_US_ONSITE_INLET") != nullptr;
+    bool extrapolate_right = std::getenv("MULTIXSCALE_RIGHT_EXTRAPOLATION_OUTFLOW") != nullptr;
+  };
+
+  void set_coupling_options(CouplingOptions const &options) { m_coupling = options; }
+
+protected:
+  CouplingOptions m_coupling;
+
+public:
 
   /**
    * @brief Integrate LB for one time step.

@@ -338,8 +338,6 @@ protected:
   const bool m_slit_y = std::getenv("MULTIXSCALE_SLIT_Y") != nullptr;
   const bool m_conserve_slit_mass = std::getenv("MULTIXSCALE_CONSERVE_FACE_MASS") != nullptr;
   SlitExteriorMass m_slit_exterior_mass{};
-  const bool m_right_extrapolation_outflow =
-      std::getenv("MULTIXSCALE_RIGHT_EXTRAPOLATION_OUTFLOW") != nullptr;
   const bool m_right_characteristic_outflow =
       std::getenv("MULTIXSCALE_RIGHT_CHARACTERISTIC_OUTFLOW") != nullptr;
   const double m_right_sponge_strength = [] {
@@ -364,7 +362,6 @@ protected:
   bool m_trace_virtual_core = false;
   uint64_t m_isolation_update = 0;
   uint64_t m_us_step{0}; // counts LBM steps for ultrasound piston phase
-  const bool m_us_onsite_inlet = std::getenv("MULTIXSCALE_US_ONSITE_INLET") != nullptr;
   std::string m_flow_mode{};
   double m_us_amplitude{0.05}, m_us_frequency{1.0 / 24.0}, m_shear_velocity{0.04};
 
@@ -765,7 +762,7 @@ void set_x_wall_velocity_field(double uy_xlo, double uy_xhi)
 
 
 bool use_right_open_outflow() const {
-  return (m_right_extrapolation_outflow || m_right_characteristic_outflow) &&
+  return (m_coupling.extrapolate_right || m_right_characteristic_outflow) &&
          m_flow_mode == "US";
 }
 
@@ -1135,7 +1132,7 @@ void integrate_push_scheme() {
   const int right_cut = get_lattice().get_grid_dimensions()[0] - 1;
   std::array<double, 2> exterior_before{};
   if (exterior_ledger) {
-    if (!m_slit_y || !m_right_extrapolation_outflow || m_right_characteristic_outflow ||
+    if (!m_slit_y || !m_coupling.extrapolate_right || m_right_characteristic_outflow ||
         m_right_sponge_strength != 0.0 || right_cut < 2)
       throw std::runtime_error("Conservative US slit requires extrapolation outflow without a sponge");
     exterior_before = slit_reservoir_mass(1, right_cut);
@@ -1217,7 +1214,7 @@ void integrate_push_scheme() {
         );
 
 
-    if (m_us_onsite_inlet) {
+    if (m_coupling.onsite_inlet) {
       apply_us_onsite_inlet(ux_us);
     } else {
       const auto us_grid = get_lattice().get_grid_dimensions();
@@ -2369,10 +2366,10 @@ FaceImpulse relax_face_velocity(
             }
       }
     };
-    if (component == 0 && paired_face && std::getenv("MULTIXSCALE_TAPERED_FACE_RELAXATION")) {
+    if (component == 0 && paired_face && m_coupling.tapered) {
       constexpr int max_planes = 6;
       const int planes = reservoir_direction == -1 &&
-                                 std::getenv("MULTIXSCALE_WIDE_LEFT_FACE_RELAXATION")
+                                 m_coupling.wide_left
                              ? max_planes : 3;
       std::array<double, max_planes> weights{};
       for (int i = 0; i < planes; ++i)
@@ -2543,13 +2540,13 @@ void set_moment_tensors(Utils::Vector3i const &measure_lower,
     // during ultrasound, so both cases can share the same unforced preparation.
     const char *md_sound_speed = std::getenv("MULTIXSCALE_ACOUSTIC_C_MD_LBU");
     const bool acoustic = md_sound_speed && m_flow_mode == "US";
-    const bool second_order = std::getenv("MULTIXSCALE_SECOND_ORDER_FACE") != nullptr;
+    const bool second_order = m_coupling.second_order;
     double c_md = 0.0;
     if (acoustic) {
       char *end = nullptr;
       c_md = std::strtod(md_sound_speed, &end);
       if (end == md_sound_speed || *end || !std::isfinite(c_md) || c_md <= 0.0 ||
-          !std::getenv("MULTIXSCALE_POST_STREAM"))
+          !m_coupling.post_stream)
         throw std::runtime_error("Acoustic coupling requires a positive MD sound speed in lattice units and MULTIXSCALE_POST_STREAM");
     }
     std::array<double, 2> lb_state_sum{}; // density and x momentum on the measuring plane
@@ -2584,7 +2581,7 @@ void set_moment_tensors(Utils::Vector3i const &measure_lower,
     std::vector<IBlock *> copy_back;
     if constexpr (Architecture == lbmpy::Arch::GPU) {
       if (m_flow_mode != "EQ" || m_slit_y || streamed_flux ||
-          std::getenv("MULTIXSCALE_POST_STREAM"))
+          m_coupling.post_stream)
         throw std::runtime_error("GPU moment coupling supports default periodic-transverse EQ only");
       native_interface = std::getenv("MULTIXSCALE_GPU_INTERFACE") != nullptr;
       if (native_interface && (second_order || std::getenv("MULTIXSCALE_TRACE_HANDOFF") ||
@@ -2988,7 +2985,7 @@ const double m17_target =
       const bool trace_handoff = std::getenv("MULTIXSCALE_TRACE_HANDOFF") != nullptr;
       const bool diagnose_face = acoustic || trace_handoff ||
                                  std::getenv("LB_COUPLING_DIAGNOSTICS") != nullptr;
-      const bool post_stream = std::getenv("MULTIXSCALE_POST_STREAM") != nullptr;
+      const bool post_stream = m_coupling.post_stream;
       std::array<double, 3> face_sums{}; // cells, mass before, mass after
       const double no_pdf = std::numeric_limits<double>::infinity();
       std::array<double, 3> slit_min_pdf{{no_pdf, no_pdf, no_pdf}};

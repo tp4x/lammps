@@ -71,6 +71,10 @@ std::vector<double> compute_md_stress_region(
   double dx, lbm_kbt, lbm_viscosity, lbm_density;
 
   std::string flow_mode;
+  LBWalberlaBase::CouplingOptions coupling;
+  bool ultrasound_coupling = false;
+  bool impose_normal_flux = false;
+  bool taper_left_md = false;
   bool schedule_shear_walls = false;
   bigint shear_start_md = 0, shear_ramp_md = 0;
   bool x_pressure_traction = false;

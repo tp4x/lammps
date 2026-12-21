@@ -94,6 +94,16 @@ FixWLBLMP::FixWLBLMP(LAMMPS *lmp, int narg, char **arg) :
     error->all(FLERR, "Fix wlblmp requires positive coupling interval, spacing and density");
 
   parse_blocks(narg - 9, &arg[9]);
+  // Use the same interface closure during equilibration and piston driving.
+  if (ultrasound_coupling) {
+    if (gpu_backend || flow_mode == "shear")
+      error->all(FLERR, "Fix wlblmp coupling ultrasound requires CPU mode EQ or US");
+    coupling.post_stream = coupling.second_order = true;
+    coupling.tapered = coupling.wide_left = true;
+    coupling.onsite_inlet = coupling.extrapolate_right = true;
+  }
+  impose_normal_flux = ultrasound_coupling || std::getenv("MULTIXSCALE_IMPOSE_NORMAL_FLUX");
+  taper_left_md = ultrasound_coupling || std::getenv("MULTIXSCALE_TAPER_LEFT_MD_RELAXATION");
   if (nevery <= 0 || !std::isfinite(dx) || dx <= 0.0 ||
       !std::isfinite(lbm_density) || lbm_density <= 0.0 ||
       !std::isfinite(rho_md_ref) || rho_md_ref <= 0.0)
@@ -129,7 +139,11 @@ FixWLBLMP::FixWLBLMP(LAMMPS *lmp, int narg, char **arg) :
     relaxation = continuum;
     continuum_relaxation = true;
   }
-  if (const char *paired = std::getenv("MULTIXSCALE_PAIRED_FACE_RELAXATION")) {
+  if (ultrasound_coupling) {
+    if (relaxation) error->all(FLERR, "Ultrasound coupling already selects paired relaxation");
+    paired_face_relaxation = true;
+    velocity_relaxation = 1.0;
+  } else if (const char *paired = std::getenv("MULTIXSCALE_PAIRED_FACE_RELAXATION")) {
     if (relaxation) error->all(FLERR, "Select only one normal velocity relaxation mode");
     relaxation = paired;
     paired_face_relaxation = true;
@@ -148,12 +162,12 @@ FixWLBLMP::FixWLBLMP(LAMMPS *lmp, int narg, char **arg) :
     } else if (velocity_relaxation > 1.0) {
       error->all(FLERR, "Normal velocity relaxation must be a fraction in [0,1]");
     }
-    if (velocity_relaxation > 0.0 &&
-        (!std::getenv("MULTIXSCALE_POST_STREAM") || std::getenv("MULTIXSCALE_ACOUSTIC_C_MD_LBU")))
+  }
+  if (velocity_relaxation > 0.0) {
+    if (!coupling.post_stream || std::getenv("MULTIXSCALE_ACOUSTIC_C_MD_LBU"))
       error->all(FLERR, "Normal velocity relaxation requires post-stream coupling without the characteristic option");
-    if (velocity_relaxation > 0.0 &&
-        (leftMDS_reg->extent_xhi > rightMDS_reg->extent_xlo ||
-         leftinterface_reg->extent_xhi > rightinterface_reg->extent_xlo))
+    if (leftMDS_reg->extent_xhi > rightMDS_reg->extent_xlo ||
+        leftinterface_reg->extent_xhi > rightinterface_reg->extent_xlo)
       error->all(FLERR, "Normal velocity relaxation requires disjoint left and right slabs");
   }
   if (const char *gain = std::getenv("MULTIXSCALE_LEFT_GRADIENT_RELAXATION")) {
@@ -163,8 +177,8 @@ FixWLBLMP::FixWLBLMP(LAMMPS *lmp, int narg, char **arg) :
         gradient_relaxation < 0 || gradient_relaxation > 1)
       error->all(FLERR, "Left gradient relaxation gain must be in [0,1]");
     if (gradient_relaxation > 0 && (!paired_face_relaxation || velocity_relaxation <= 0 ||
-        !std::getenv("MULTIXSCALE_TAPERED_FACE_RELAXATION") ||
-        !std::getenv("MULTIXSCALE_TAPER_LEFT_MD_RELAXATION") ||
+        !coupling.tapered ||
+        !taper_left_md ||
         std::getenv("MULTIXSCALE_COSINE_LEFT_MD_RELAXATION") ||
         std::getenv("MULTIXSCALE_RELAXATION_VIA_OBMD")))
       error->all(FLERR, "Left gradient relaxation requires paired normal feedback with four-bin MD taper");
@@ -194,7 +208,7 @@ FixWLBLMP::FixWLBLMP(LAMMPS *lmp, int narg, char **arg) :
       error->all(FLERR, "Shear budget requires periodic transverse faces, streamed traction and direct tangential relaxation");
   }
   if (tangential_relaxation_active() || shear_normal_relaxation) {
-    if (!std::getenv("MULTIXSCALE_POST_STREAM"))
+    if (!coupling.post_stream)
       error->all(FLERR, "Shear velocity relaxation requires post-stream coupling");
     const double tol = 1e-8 * dx;
     if (leftMDS_reg->extent_xhi > rightMDS_reg->extent_xlo ||
@@ -309,7 +323,7 @@ mdR_hi = pos_to_cell_hi(Vector3d{
   if (std::getenv("MULTIXSCALE_SLIT_Y")) {
     if (domain->xperiodic || domain->yperiodic || !domain->zperiodic || gy < 5 ||
         (flow_mode != "EQ" && flow_mode != "US") ||
-        !std::getenv("MULTIXSCALE_POST_STREAM") ||
+        !coupling.post_stream ||
         std::getenv("MULTIXSCALE_RIGHT_CHARACTERISTIC_OUTFLOW") ||
         std::getenv("MULTIXSCALE_ACOUSTIC_C_MD_LBU"))
       error->all(FLERR, "LBM slit requires nonperiodic x/y, periodic z, post-stream EQ or US");
@@ -367,7 +381,7 @@ mdR_hi = pos_to_cell_hi(Vector3d{
   
   if (gpu_backend && (flow_mode != "EQ" || vtk_output ||
                       std::getenv("MULTIXSCALE_SLIT_Y") ||
-                      std::getenv("MULTIXSCALE_POST_STREAM")))
+                      coupling.post_stream))
     error->all(FLERR, "Fix wlblmp backend gpu requires default EQ with vtk no");
 #ifndef MULTIXSCALE_CUDA_BRIDGE
   if (gpu_backend)
@@ -387,6 +401,7 @@ mdR_hi = pos_to_cell_hi(Vector3d{
     lb = gen[0](params);
   }
 
+  lb->set_coupling_options(coupling);
   lb->set_flow_mode(flow_mode);
   configure_virtual_core_isolation();
   const double lb_time = nevery * update->dt;
@@ -618,9 +633,9 @@ void FixWLBLMP::configure_virtual_core_isolation()
       domain->xperiodic || !domain->yperiodic || !domain->zperiodic ||
       domain->triclinic || std::getenv("MULTIXSCALE_SLIT_Y") ||
       std::getenv("MULTIXSCALE_ACOUSTIC_C_MD_LBU") ||
-      !std::getenv("MULTIXSCALE_POST_STREAM") ||
-      !std::getenv("MULTIXSCALE_SECOND_ORDER_FACE") ||
-      !std::getenv("MULTIXSCALE_IMPOSE_NORMAL_FLUX"))
+      !coupling.post_stream ||
+      !coupling.second_order ||
+      !impose_normal_flux)
     error->all(FLERR, "Virtual core isolation requires CPU EQ/US with periodic transverse axes, "
                       "post-stream second-order faces and shared normal flux");
   if (intL_hi[0] - intL_lo[0] != 1 || intR_hi[0] - intR_lo[0] != 1)
@@ -783,7 +798,7 @@ void FixWLBLMP::relax_interface_velocity(int component)
                            "# step side md_mass lb_mass md_ux_before lb_ux_before ")
           << "requested_lb_impulse "
              "applied_lb_impulse applied_md_impulse min_axial_pdf";
-      if (!tangential && paired && std::getenv("MULTIXSCALE_TAPERED_FACE_RELAXATION"))
+      if (!tangential && paired && coupling.tapered)
         log << " lb_extrapolated_ux_change";
       log << '\n';
     }
@@ -793,7 +808,7 @@ void FixWLBLMP::relax_interface_velocity(int component)
   for (int side = 0; side < 2; ++side) {
     const auto *slab = slabs[side];
     const bool taper_md = side == 0 && !tangential && paired &&
-        !relaxation_via_obmd && std::getenv("MULTIXSCALE_TAPER_LEFT_MD_RELAXATION");
+        !relaxation_via_obmd && taper_left_md;
     const bool cosine_md = taper_md && std::getenv("MULTIXSCALE_COSINE_LEFT_MD_RELAXATION");
     constexpr int cosine_bins = 6;
     const double xmax = cosine_md ? slab->extent_xlo + cosine_bins * dx :
@@ -1044,20 +1059,19 @@ void FixWLBLMP::post_force(int vflag)
   const bool trace_shear_budget = std::getenv("MULTIXSCALE_TRACE_SHEAR_BUDGET");
   const bool use_streamed_flux = std::getenv("MULTIXSCALE_STREAMED_SHEAR_TRACTION");
   const bool impose_streamed_flux = std::getenv("MULTIXSCALE_IMPOSE_SHEAR_FLUX");
-  const bool impose_normal_flux = std::getenv("MULTIXSCALE_IMPOSE_NORMAL_FLUX");
   const bool trace_normal_flux = std::getenv("MULTIXSCALE_TRACE_NORMAL_FLUX") || impose_normal_flux;
   // With an isolated core, both half ranges of the target must be physical.
   // The reservoir cut already sampled below supplies the normal stress.
   const bool normal_at_dpd_face = !isolate_virtual_core &&
       std::getenv("MULTIXSCALE_NORMAL_FLUX_AT_DPD_FACE");
   if (normal_at_dpd_face && (!impose_normal_flux ||
-      !std::getenv("MULTIXSCALE_SECOND_ORDER_FACE") || std::getenv("MULTIXSCALE_SLIT_Y")))
+      !coupling.second_order || std::getenv("MULTIXSCALE_SLIT_Y")))
     error->all(FLERR, "DPD-face sampling requires shared normal flux and a periodic second-order face");
   const bool trace_face_mass = std::getenv("MULTIXSCALE_TRACE_FACE_MASS");
   const bool close_face_mass = std::getenv("MULTIXSCALE_CONSERVE_FACE_MASS");
   if (close_face_mass && ((flow_mode != "EQ" && flow_mode != "US") ||
       !std::getenv("MULTIXSCALE_SLIT_Y") ||
-      !std::getenv("MULTIXSCALE_POST_STREAM") || velocity_relaxation_active() ||
+      !coupling.post_stream || velocity_relaxation_active() ||
       tangential_relaxation_active()))
     error->all(FLERR, "Conservative face mass requires an EQ or US post-stream slit without velocity relaxation");
   if (close_face_mass && !roi_mass_crossing) {
@@ -1072,18 +1086,18 @@ void FixWLBLMP::post_force(int vflag)
       error->all(FLERR, "OBMD ROI cut must coincide with the LB control volume cut");
   }
   if (trace_face_mass && (!std::getenv("MULTIXSCALE_SLIT_Y") ||
-                          !std::getenv("MULTIXSCALE_POST_STREAM")))
+                          !coupling.post_stream))
     error->all(FLERR, "Face mass diagnostics require post-stream slit-y coupling");
   if (pressure_offset_md != 0.0 && !impose_normal_flux)
     error->all(FLERR, "pressure_offset_md requires shared normal link flux");
   if (trace_normal_flux && ((flow_mode != "EQ" && flow_mode != "US") ||
-      !std::getenv("MULTIXSCALE_POST_STREAM") ||
+      !coupling.post_stream ||
       (impose_normal_flux && std::getenv("MULTIXSCALE_ACOUSTIC_C_MD_LBU"))))
     error->all(FLERR, "Normal link flux requires post-stream EQ or US without a competing acoustic target");
   if (impose_streamed_flux && use_streamed_flux)
     error->all(FLERR, "Select one streamed shear traction mode");
   if ((trace_streamed_flux || use_streamed_flux || impose_streamed_flux) &&
-      (flow_mode != "shear" || !std::getenv("MULTIXSCALE_POST_STREAM")))
+      (flow_mode != "shear" || !coupling.post_stream))
     error->all(FLERR, "Streamed shear traction requires post-stream shear coupling");
   if (trace_shear_budget &&
       (!use_streamed_flux || shear_budget == ShearBudget::Off || impose_streamed_flux))
@@ -1099,7 +1113,7 @@ void FixWLBLMP::post_force(int vflag)
     // *** multixscale: test on-site face reconstruction after streaming.
     // The legacy order collides the imposed stress, then overwrites the
     // reconstructed arrivals with populations streamed from the LB interior.
-    if (std::getenv("MULTIXSCALE_POST_STREAM")) {
+    if (coupling.post_stream) {
       std::array<double, 2> reservoir_before{};
       if (close_face_mass)
         reservoir_before = lb->slit_reservoir_mass(intL_hi[0], intR_lo[0]);
@@ -1279,6 +1293,12 @@ void FixWLBLMP::parse_blocks(int narg, char **arg)
     iarg += 2;
 }
 
+else if (strcmp(arg[iarg], "coupling") == 0) {
+    if (iarg + 1 >= narg || strcmp(arg[iarg + 1], "ultrasound") != 0)
+      error->all(FLERR, "Fix wlblmp coupling expects ultrasound");
+    ultrasound_coupling = true;
+    iarg += 2;
+}
 else if (strcmp(arg[iarg], "backend") == 0) {
     if (iarg + 1 >= narg ||
         (strcmp(arg[iarg + 1], "cpu") != 0 && strcmp(arg[iarg + 1], "gpu") != 0))
