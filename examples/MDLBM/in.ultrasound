@@ -1,0 +1,79 @@
+# Ultrasound along x through LBM, DPD and LBM. All input values use LJ units.
+variable            amplitude index 0.20
+variable            cycles    index 4
+variable            period    index 1280
+
+# Prepare a periodic DPD slab at density 4. Measure its pressure before
+# opening the ends so the LBM and DPD reference pressures match.
+units               lj
+atom_style          atomic
+boundary            p p p
+processors          * 1 1
+comm_modify         vel yes
+region              fluid     block  43 117  0 6 0 6 units box
+create_box          1 fluid
+lattice             fcc 4.0
+create_atoms        1 box
+mass                1 1.0
+velocity            all create 0.1 612483 mom yes dist gaussian loop geom
+pair_style          dpd 0.1 1.0 12345
+pair_coeff          * * 56.4 9.0 1.0
+neighbor            0.4 bin
+neigh_modify        delay 0 every 1
+timestep            0.0042
+fix                 integrate all nve
+fix                 average all ave/time 100 10 2000 c_thermo_press
+thermo              200
+thermo_style        custom step atoms temp press
+run                 2000
+variable            pref      equal $(f_average)
+unfix               average
+unfix               integrate
+
+# Keep the particle coordinates and velocities while opening the x boundaries.
+change_box          all x final 0 160 units box
+set                 group all image 0 NULL NULL
+change_box          all boundary f p p
+reset_timestep      0
+pair_style          dpd 0.1 1.0 12348
+pair_coeff          * * 56.4 9.0 1.0
+
+# Physical DPD region 48 <= x < 112. Each five-cell OBMD buffer overlaps
+# the LBM region. Sample MD stress just inside each interface.
+region              leftB     block  43  48  0 6 0 6 units box
+region              rightB    block 112 117  0 6 0 6 units box
+region              noShear   block   0   0  0 0 0 0 units box
+region              leftI     block  47  48  0 6 0 6 units box
+region              rightI    block 112 113  0 6 0 6 units box
+region              leftMDS   block  48  50  0 6 0 6 units box
+region              rightMDS  block 110 112  0 6 0 6 units box
+
+# One lattice cell per LJ length and one LB update every 10 MD steps.
+variable            sound     equal 6.861147*32/28
+timestep            $(1/(10*sqrt(3)*v_sound))
+fix                 1 all nve
+
+fix                 2 all obmd 1 1 112233 0.0 0.0 0.55 0.008414777721416343 396 &
+                        region1 leftB region2 rightB region3 noShear region4 noShear &
+                        region5 leftB region6 rightB buffersize 5 gfac 0.25 stepparallel 0 stepperp 1 &
+                        maxattempt 1 usher 1 91.1424 1.0 0.02 10000 1.5 1.0 40 charged 0 &
+                        coupling 1 pressure_ref ${pref}
+
+# Use the ultrasound coupling during both equilibration and driving.
+fix                 3 all wlblmp 10 0.0 0.14525 1.0 1 1.0 &
+                        leftI leftI rightI rightI leftMDS leftMDS rightMDS rightMDS &
+                        coupling ultrasound mode EQ vtk no &
+                        rho_md 4 pressure_offset_md $(v_pref-4*v_sound*v_sound)
+
+compute             peratom all stress/atom NULL
+compute             bins all chunk/atom bin/1d x lower 1 units box
+fix                 profile all ave/chunk 10 1 10 bins vx density/number file dpd.out
+thermo_style        custom step time atoms temp
+thermo              320
+
+# Switch on the piston without resetting either solver. Frequency is in
+# cycles per LJ time unit. The first driven LB update has zero phase.
+run                 1280
+print               "$(step) $(dt) ${period} ${amplitude}" file drive.dat screen no
+fix_modify          3 start_ultrasound ${amplitude} $(1/(v_period*dt))
+run                 $(v_cycles*v_period:%.0f) pre no

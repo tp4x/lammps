@@ -345,6 +345,7 @@ set(STANDARD_PACKAGES
   MBX
   MC
   MDI
+  MDLBM
   MEAM
   MESONT
   MGPT
@@ -361,6 +362,7 @@ set(STANDARD_PACKAGES
   MOLECULE
   MOLFILE
   NETCDF
+  OBMD
   ORIENT
   PERI
   PHONON
@@ -480,6 +482,7 @@ endif()
 # in an error instead of skipping over files
 pkg_depends(ML-IAP ML-SNAP)
 pkg_depends(LATBOLTZ MPI)
+pkg_depends(MDLBM MPI)
 pkg_depends(SCAFACOS MPI)
 pkg_depends(AMOEBA KSPACE)
 pkg_depends(DIELECTRIC KSPACE)
@@ -631,7 +634,7 @@ else()
   set(CUDA_REQUEST_PIC)
 endif()
 
-foreach(PKG_WITH_INCL GRAPHICS KSPACE PYTHON ML-IAP VORONOI COLVARS ML-HDNNP MDI MOLFILE NETCDF
+foreach(PKG_WITH_INCL GRAPHICS KSPACE PYTHON ML-IAP VORONOI COLVARS ML-HDNNP MDI MDLBM MOLFILE NETCDF
         PLUMED QMMM QMMM-XTB ML-QUIP ML-RUNNER SCAFACOS MACHDYN KIM COMPRESS ML-PACE LEPTON FENIX EXTRA-COMMAND MBX)
   if(PKG_${PKG_WITH_INCL})
     include(Packages/${PKG_WITH_INCL})
@@ -747,7 +750,7 @@ endif()
 # packages which selectively include variants based on enabled styles
 # e.g. accelerator packages
 ######################################################################
-foreach(PKG_WITH_INCL CORESHELL DPD-BASIC DPD-SMOOTH MC MISC PHONON QEQ OPENMP KOKKOS OPT INTEL GPU)
+foreach(PKG_WITH_INCL CORESHELL DPD-BASIC DPD-SMOOTH MC MISC OBMD PHONON QEQ OPENMP KOKKOS OPT INTEL GPU)
   if(PKG_${PKG_WITH_INCL})
     include(Packages/${PKG_WITH_INCL})
   endif()
