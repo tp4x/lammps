@@ -1,6 +1,6 @@
 # Ultrasound along x through LBM, DPD and LBM. All input values use LJ units.
 variable            amplitude index 0.20
-variable            cycles    index 4
+variable            cycles    index 6
 variable            period    index 1280
 
 # Prepare a periodic DPD slab at density 4. Measure its pressure before
@@ -74,6 +74,6 @@ thermo              320
 # Switch on the piston without resetting either solver. Frequency is in
 # cycles per LJ time unit. The first driven LB update has zero phase.
 run                 1280
-print               "$(step) $(dt) ${period} ${amplitude}" file drive.dat screen no
+print               "$(step) $(dt) ${period} ${amplitude} ${cycles}" file drive.dat screen no
 fix_modify          3 start_ultrasound ${amplitude} $(1/(v_period*dt))
 run                 $(v_cycles*v_period:%.0f) pre no

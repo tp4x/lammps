@@ -661,7 +661,7 @@ bool FixWLBLMP::velocity_relaxation_active() const
   return velocity_relaxation > 0.0 &&
       (flow_mode == "US" || (flow_mode == "shear" && shear_normal_relaxation) ||
        (flow_mode == "EQ" && paired_face_relaxation &&
-        std::getenv("MULTIXSCALE_EQ_PAIRED_RELAXATION")));
+        (ultrasound_coupling || std::getenv("MULTIXSCALE_EQ_PAIRED_RELAXATION"))));
 }
 
 void FixWLBLMP::end_of_step()

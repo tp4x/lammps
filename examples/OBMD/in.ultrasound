@@ -1,0 +1,103 @@
+# Ultrasound wave in a DPD fluid with open x boundaries (fix obmd). LJ units.
+#
+# box 30 x 10 x 10, number density 3
+#   0 <= x <  5   left buffer:  reference pressure + oscillating pressure
+#   5 <= x < 25   region of interest
+#  25 <= x < 30   right buffer: reference pressure
+
+variable            dp       index 4.0     # pressure amplitude
+variable            period   index 500     # MD steps per cycle, multiple of 100
+variable            cycles   index 24      # number of driven cycles
+variable            equil    index 3000    # steps with open ends before driving
+
+variable            rho      equal 3.0
+variable            area     equal 100.0
+variable            buf      equal 5.0     # buffer length
+variable            gfac     equal 0.25    # inner fraction of buffer with smooth weight
+
+units               lj
+atom_style          atomic
+boundary            p p p
+comm_modify         vel yes
+newton              on
+
+# --- periodic fluid: equilibrate and measure the reference pressure ---
+
+region              box block 0 30 0 10 0 10 units box
+create_box          1 box
+create_atoms        1 random $(v_rho*30*v_area) 48271 NULL
+mass                1 1.0
+velocity            all create 1.0 612483 mom yes dist gaussian loop geom
+
+pair_style          dpd 1.0 1.0 12345
+pair_coeff          1 1 25.0 4.5 1.0
+neighbor            0.3 bin
+neigh_modify        delay 0 every 1
+timestep            0.01
+
+fix                 integrate all nve
+fix                 average all ave/time 10 200 4000 c_thermo_press start 2000
+thermo              500
+thermo_style        custom step temp press density atoms
+run                 4000
+variable            pref equal $(f_average)
+print               "Reference pressure: ${pref}"
+unfix               average
+
+# --- open the x boundaries ---
+
+set                 group all image 0 NULL NULL
+change_box          all boundary f p p
+reset_timestep      0
+
+# The buffers end 0.001 inside the box. Fix obmd deletes atoms that leave the
+# buffers, with a tolerance of 1e-6, and must do so before they leave the box.
+region              left  block  0.001  5     0 10 0 10 units box
+region              right block 25     29.999 0 10 0 10 units box
+region              roi   block  5     25     0 10 0 10 units box
+
+# fix ID group obmd type nfreq seed dpxx freq alpha tau nbuf keyword ...
+# Each buffer is kept at alpha*nbuf particles, nbuf = rho*buf*area. With
+# "coupling 0" the load on both ends is the constant pressure_ref. dpxx and
+# freq are not used in that mode, so the wave is added with fix addforce below.
+# Regions 3 and 4 are only used for shear and repeat the buffers here.
+fix                 open all obmd 1 1 112233 0.0 0.0 0.75 0.05 $(v_rho*v_buf*v_area) &
+                        region1 left region2 right region3 left region4 right &
+                        region5 left region6 right buffersize ${buf} gfac ${gfac} &
+                        stepparallel 0 stepperp 1 maxattempt 1 &
+                        usher 1 10.0 0.1 0.02 10000.0 1.0 1.0 40 &
+                        charged 0 coupling 0 pressure_ref ${pref}
+
+# Spread the oscillating load over the left buffer with the weight of fix obmd:
+# 1 in the outer part, smoothly to 0 at the interface to the region of interest.
+variable            s atom (v_buf-x)/(v_gfac*v_buf)
+variable            g atom (v_s>=1.0)+(v_s>0.0)*(v_s<1.0)*0.5*(1.0-cos(PI*v_s))
+compute             norm all reduce sum v_g
+
+variable            on     equal 0
+variable            t0     equal 0
+variable            pin    equal v_on*v_dp*sin(2.0*PI*(step-v_t0)/v_period)
+variable            load   equal v_pin*v_area/c_norm
+variable            fdrive atom v_load*v_g
+fix                 drive all addforce v_fdrive 0.0 0.0
+
+variable            nroi equal count(all,roi)
+variable            nL   equal count(all,left)
+variable            nR   equal count(all,right)
+variable            uroi equal vcm(all,x,roi)
+thermo_style        custom step temp atoms v_nL v_nroi v_nR v_uroi
+run                 ${equil}
+
+# --- drive the wave ---
+
+variable            t0 equal $(step)
+variable            on equal 1
+print               "$(step) $(dt) ${period} ${dp} ${cycles} $(v_rho) $(v_buf) $(lx)" &
+                        file drive.dat screen no
+
+# 20 profiles per cycle, each averaged over 1/20 of the period
+variable            nout equal $(v_period/20:%.0f)
+compute             bins all chunk/atom bin/1d x lower 1.0 units box
+fix                 profile all ave/chunk 1 ${nout} ${nout} bins density/number vx file profile.dat
+thermo              ${period}
+run                 $(v_cycles*v_period:%.0f)

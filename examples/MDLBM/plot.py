@@ -7,7 +7,7 @@ import numpy as np
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-start, dt, period, amplitude = np.loadtxt("drive.dat")
+start, dt, period, amplitude, _ = np.loadtxt("drive.dat")
 lb = np.loadtxt("LBM_X_Profile.out", usecols=(0, 2, 4, 5))
 steps = np.unique(lb[:, 0])
 stride = steps[1] - steps[0]

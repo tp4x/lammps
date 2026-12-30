@@ -66,6 +66,11 @@ src/Makefile.package.settings-e
 /dev
 .Rhistory
 
+# Example run output
+/examples/MDLBM/tests/
+/examples/MDLBM/output/
+/examples/OBMD/output/
+
 # Claude code generated/maintained files
 /CLAUDE.md
 /plans

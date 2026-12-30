@@ -1,0 +1,81 @@
+# DPD fluid at rest with open x boundaries (fix obmd). LJ units.
+#
+# box 30 x 10 x 10, number density 3
+#   0 <= x <  5   left buffer, reference pressure
+#   5 <= x < 25   region of interest, density stays at 3
+#  25 <= x < 30   right buffer, reference pressure
+
+variable            seed     index 48271   # change for an independent run
+variable            equil    index 2000    # steps with open ends before sampling, multiple of block
+variable            blocks   index 4       # number of sampled density profiles
+variable            block    index 1000    # steps averaged in each profile, multiple of 10
+variable            pscale   index 1.0     # factor on the reference pressure, 1 = equilibrium
+
+variable            rho      equal 3.0
+variable            area     equal 100.0
+variable            buf      equal 5.0     # buffer length
+
+units               lj
+atom_style          atomic
+boundary            p p p
+comm_modify         vel yes
+newton              on
+
+# --- periodic fluid: equilibrate and measure the reference pressure ---
+
+region              box block 0 30 0 10 0 10 units box
+create_box          1 box
+create_atoms        1 random $(v_rho*30*v_area) ${seed} NULL
+mass                1 1.0
+velocity            all create 1.0 $(v_seed+1) mom yes dist gaussian loop geom
+
+pair_style          dpd 1.0 1.0 $(v_seed+2)
+pair_coeff          1 1 25.0 4.5 1.0
+neighbor            0.3 bin
+neigh_modify        delay 0 every 1
+timestep            0.01
+
+fix                 integrate all nve
+fix                 average all ave/time 10 200 4000 c_thermo_press start 2000
+thermo              1000
+thermo_style        custom step temp press density atoms
+run                 4000
+variable            pref equal $(f_average*v_pscale)
+print               "Reference pressure: ${pref}"
+unfix               average
+
+# --- open the x boundaries ---
+
+set                 group all image 0 NULL NULL
+change_box          all boundary f p p
+reset_timestep      0
+
+# The buffers end 0.001 inside the box. Fix obmd deletes atoms that leave the
+# buffers, with a tolerance of 1e-6, and must do so before they leave the box.
+region              left  block  0.001  5     0 10 0 10 units box
+region              right block 25     29.999 0 10 0 10 units box
+region              roi   block  5     25     0 10 0 10 units box
+
+# fix ID group obmd type nfreq seed dpxx freq alpha tau nbuf keyword ...
+# Each buffer is kept at alpha*nbuf particles, nbuf = rho*buf*area. With
+# "coupling 0" the load on both ends is the constant pressure_ref.
+# Regions 3 and 4 are only used for shear and repeat the buffers here.
+fix                 open all obmd 1 1 $(v_seed+3) 0.0 0.0 0.75 0.05 $(v_rho*v_buf*v_area) &
+                        region1 left region2 right region3 left region4 right &
+                        region5 left region6 right buffersize ${buf} gfac 0.25 &
+                        stepparallel 0 stepperp 1 maxattempt 1 &
+                        usher 1 10.0 0.1 0.02 10000.0 1.0 1.0 40 &
+                        charged 0 coupling 0 pressure_ref ${pref}
+
+variable            nL   equal count(all,left)
+variable            nroi equal count(all,roi)
+variable            nR   equal count(all,right)
+thermo_style        custom step temp atoms v_nL v_nroi v_nR
+run                 ${equil}
+
+# --- sample the density along x ---
+
+print               "${rho} ${buf} $(lx) ${blocks}" file settings.dat screen no
+compute             bins all chunk/atom bin/1d x lower 1.0 units box
+fix                 profile all ave/chunk 10 $(v_block/10:%.0f) ${block} bins density/number file density.dat
+run                 $(v_blocks*v_block:%.0f)
