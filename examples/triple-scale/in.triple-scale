@@ -2,7 +2,7 @@
 # Run from output/ via run.sh. Reuse the SWINGER equilibrium state.
 variable        water index ../../SWINGER-OBMD
 variable        steps index 1000
-variable        pref index 7.6
+variable        pref index 10.5
 variable        fixed index 0
 if "${fixed} == 1" then "variable source string 'pxx ${pref}'" &
                     else "variable source string 'wlblmp lb'"
@@ -16,10 +16,15 @@ comm_modify     vel yes                  # DPD needs the velocities of ghost ato
 
 # ---------- Water: positions, velocities and bundles of an equilibrated run ----------
 
-fix             1 all property/atom d_bundle     # bundle of each atom, 0 for free water
-read_data       ${water}/equilibrium.data fix 1 NULL Bundles &
-                extra/bond/per/atom 2 extra/angle/per/atom 1 extra/special/per/atom 2
+read_data       ${water}/equilibrium.data extra/bond/per/atom 2 extra/angle/per/atom 1 &
+                extra/special/per/atom 2
 molecule        bundle ${water}/bundle.mol                # 4 waters, inserted in the buffers
+
+# Number the bundles: the first 11004 atoms are 917 bundles of 12 atoms. The rest
+# is free water with bundle number 0.
+fix             1 all property/atom d_bundle
+variable        bundle atom (id<=11004)*ceil(id/12)
+set             group all d_bundle v_bundle
 
 # Fit 34 x 6 x 6 lattice cells. Extend x by less than 3e-6 per end.
 variable        dx equal ly/6

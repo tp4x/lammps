@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Run a SWINGER-OBMD example and check or plot its result.
 #
-#   bash run.sh [equilibrium|shear] [LAMMPS arguments]
+#   bash run.sh [equilibrium|td-update|shear] [LAMMPS arguments]
 #
 # All files are written to output/<name>/. The exit status of the equilibrium
-# case is nonzero if the density or temperature error exceeds the tolerance.
+# and td-update cases is nonzero if an error exceeds its tolerance. The td-update
+# case is a short test. Run in.td_update directly to find a new force.
 # The shear case is large and needs about 100 cores: NP=96 bash run.sh shear
 #
 # LAMMPS is taken from the first of these that exists:
@@ -24,8 +25,11 @@ if [[ $# -gt 0 && $1 != -* ]]; then
 fi
 case $name in
     equilibrium) input=in.equilibrium; analysis=check_equilibrium.py ;;
+    td-update)   input=in.td_update; analysis=check_td_update.py
+                 # LAMMPS uses the first value given for a variable
+                 set -- "$@" -var copies 1 -var n 500 -var steps 1000 -var strength 20.0 ;;
     shear)       input=in.swinger_dpd_obmd; analysis=plot_shear.py ;;
-    *) echo "Unknown case '$name'. Use equilibrium or shear." >&2; exit 2 ;;
+    *) echo "Unknown case '$name'. Use equilibrium, td-update or shear." >&2; exit 2 ;;
 esac
 
 if [[ -n ${LAMMPS_BIN:-} ]]; then
@@ -77,7 +81,7 @@ out=$here/output/$name
 mkdir -p "$out"
 cd "$out"
 # never analyze profiles of an earlier run
-rm -f profile.dat
+rm -f profile.dat td_force_final.dat
 cp "$here"/{equilibrium.data,bundle.mol,td_force_lj.dat} .
 echo "LAMMPS: $exe"
 echo "Output: $out"

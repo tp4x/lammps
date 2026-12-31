@@ -1,0 +1,117 @@
+# Undriven SPC -> SWINGER -> DPD -> waLBerla as in in.triple-scale, but the
+# thermodynamic force starts at zero and is corrected during the run.
+# Run from output/ via run.sh. Reuse the SWINGER equilibrium state.
+variable        water index ../../SWINGER-OBMD
+variable        steps index 80000
+variable        n index 2500             # MD steps between two corrections of the force
+variable        strength index 40.0      # size of one correction, 80 overshoots
+variable        pref index 10.5
+variable        fixed index 0
+if "${fixed} == 1" then "variable source string 'pxx ${pref}'" &
+                    else "variable source string 'wlblmp lb'"
+
+units           lj
+atom_style      full                     # molecules with charges
+boundary        f p p                    # open in x, periodic in y and z
+processors      * 1 1
+newton          on
+comm_modify     vel yes                  # DPD needs the velocities of ghost atoms
+
+# ---------- Water: positions, velocities and bundles of an equilibrated run ----------
+
+read_data       ${water}/equilibrium.data extra/bond/per/atom 2 extra/angle/per/atom 1 &
+                extra/special/per/atom 2
+molecule        bundle ${water}/bundle.mol                # 4 waters, inserted in the buffers
+
+# Number the bundles: the first 11004 atoms are 917 bundles of 12 atoms. The rest
+# is free water with bundle number 0.
+fix             1 all property/atom d_bundle
+variable        bundle atom (id<=11004)*ceil(id/12)
+set             group all d_bundle v_bundle
+
+# Fit 34 x 6 x 6 lattice cells. Extend x by less than 3e-6 per end.
+variable        dx equal ly/6
+change_box      all x final $(-17*v_dx) $(17*v_dx) units box
+variable        face equal 10*v_dx
+
+# ---------- Interactions ----------
+
+# SPC water with reaction-field electrostatics (dielectric constant 80).
+# Columns: epsilon, sigma, cutoff, radius below which the force is capped.
+pair_style      spc 2.843 80.0
+pair_coeff      1 1 1.0 1.0 2.843 0.537
+pair_coeff      1 2 0.0 1.0 2.843 0.253
+pair_coeff      2 2 0.0 1.0 2.843 0.442
+special_bonds   lj/coul 0.0 0.0 0.0      # none inside a molecule
+
+# Bonds and angles are kept rigid by fix 3. Only their lengths matter.
+bond_style      harmonic
+bond_coeff      1 64543.0 0.315856       # O-H, 1 A
+angle_style     harmonic
+angle_coeff     1 3219.6 109.47          # H-O-H
+
+neighbor        1.27 bin
+neigh_modify    delay 0 every 1
+timestep        0.0006365                # 1 fs, 2 fs is unstable
+
+# ---------- Resolution change and open boundaries ----------
+
+# Line 1: 4 waters per bundle, center x = 0, then distances from the center:
+#         bundling starts at 3.16, hybrid region from 5.05 to 7.9
+# Line 2: springs that hold the 4 waters of a bundle together
+# Line 3: DPD forces between bundles (repulsion a, friction gamma)
+# Line 4: DPD thermostat between atoms
+# Line 5: thermodynamic force, keeps the density uniform across the hybrid region.
+#         It is zero at the start (no tdforce file) and is corrected after every n
+#         steps with the density in column 3 of fix density, between the distances
+#         3.8 and 9.15 from the center. The density is smoothed over 0.45. The final
+#         force is written to td_force_final.dat, for tdforce in later runs
+# Line 6: pressure source and width of the buffers. nbuf is the bundle count of
+#         a buffer at bulk density. Bundles are inserted below alpha*nbuf
+# Line 7: inserted molecule, its rigid bonds (fix 3), and the search for a place
+fix             2 all swinger/obmd 4 0.0 3.1586 5.0537 7.8964 &
+                rskin 1.2634 kspring 154.26 r0 0.94757 rmax 3.7903 bcut1 1.2318 bcut2 1.7372 &
+                a_dpd 74.367 gamma_dpd 8.2566 T_dpd 3.8132 rc_dpd 2.2581 cut_dpd 2.2557 &
+                gamma_at 0.098194 rc_at_dpd 4.1061 at_dpd all oxygen_type 1 bundles bundle seed 7459 &
+                tdupdate f_density[3] ${strength} 3.8 9.15 0.45 tdwrite td_force_final.dat &
+                obmd ${source} buffer $(7*v_dx) nbuf 251 alpha 0.7 tau 0.02 &
+                mol bundle shake 3 usher 51.68 0.5 40 nfreq 10 rebundle 150 seed 4321
+
+# Apply SHAKE before sampling the stress, including constraint forces.
+fix             3 all shake 1e-4 20 0 b 1 a 1 mol bundle
+fix             4 all nve
+
+
+# One LB interface cell in each buffer. Sample the two adjacent DPD cells.
+region          leftI  block $(-11*v_dx) $(-v_face) EDGE EDGE EDGE EDGE units box
+region          rightI block ${face} $(11*v_dx) EDGE EDGE EDGE EDGE units box
+region          leftM  block $(-v_face) $(-8*v_dx) EDGE EDGE EDGE EDGE units box
+region          rightM block $(8*v_dx) ${face} EDGE EDGE EDGE EDGE units box
+
+# Map the lattice reference pressure to pref in MD units.
+# rho is mass density in oxygen LJ units. No piston motion or shear.
+variable        stride index 20
+variable        rho equal 1.0/0.83718
+variable        speed equal v_dx/(dt*v_stride)
+compute         peratom all stress/atom NULL
+fix             lb all wlblmp ${stride} 0.0 0.14525 1.0 1 ${dx} &
+                leftI leftI rightI rightI leftMDS leftM rightMDS rightM &
+                coupling equilibrium average_flux yes mode EQ vtk no &
+                rho_md ${rho} pressure_offset_md $(v_pref-v_rho*v_speed^2/3)
+
+compute_modify  thermo_temp dynamic/dof yes
+thermo_style    custom step atoms temp f_2[1] f_2[2] f_2[3] f_2[4]
+thermo          100
+compute         bins all chunk/atom bin/1d x lower $(v_dx/2) units box
+variable        mx atom mass*vx
+variable        m atom mass
+fix             profile all ave/chunk 10 10 100 bins density/mass temp v_mx v_m &
+                adof 2 file profile.dat
+
+# Density for the correction of the thermodynamic force, averaged over n steps:
+#   new force = old force - strength * slope of the relative density
+compute         fine all chunk/atom bin/1d x lower 0.25 units box
+fix             density all ave/chunk 10 $(v_n/10:%.0f) ${n} fine density/mass
+
+print           "${face} ${rho} ${speed} ${stride} ${pref} ${fixed}" file scales.dat screen no
+run             ${steps}

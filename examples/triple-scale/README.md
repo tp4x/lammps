@@ -16,6 +16,18 @@ physical particle region. The cumulative RMS uses the time-averaged
 velocity of each particle bin from step zero to the end of each window.
 It includes any net drift.
 
+Two short cases validate the code, each with 50 LBM steps:
+
+    ./run.sh equilibrium     # stored thermodynamic force
+    ./run.sh td-update       # force starts at zero and is corrected twice
+
+They compare density, temperature and, in the second case, the final force with
+reference_equilibrium.dat and reference_td_update.dat. The exit status is
+nonzero if an error exceeds its tolerance. The number of ranks must divide the
+34 lattice cells along x: 1, 2, 17 or 34. The first case uses in.triple-scale.
+The second uses in.td_update, which also finds a new force when it is run for
+longer. See ../SWINGER-OBMD/README.md for the keywords.
+
 The example reads equilibrium.data, bundle.mol, td_force_lj.dat and
 profiles.py from ../SWINGER-OBMD. The two halves are mirror images in
 geometry, with periodic y and z. Distances below are in oxygen LJ units.
@@ -50,7 +62,9 @@ Neither option enforces zero velocity throughout the fluid. This example
 keeps the ends at rest and does not transfer shear traction to the buffers.
 
 The 34 x 6 x 6 lattice has unit reference density, mapped to 1 g/cm^3.
-The pressure offset sets the initial normal pressure to 7.6 LJ. The
+The pressure offset sets the initial normal pressure to 10.5 LJ, the pressure at
+which the starting water and the thermodynamic force were equilibrated. Use
+`-var pref 7.6` for the earlier reference, which gave a DPD density of 0.90. The
 lattice viscosity 0.14525 comes from the MDLBM example. Neither viscosity
 nor sound speed has been fitted to this water model.
 
@@ -63,7 +77,8 @@ steps and save results in separate subdirectories of output/ named after
 the run. Both retain paired velocity corrections and MD stress sampling.
 The fixed case bypasses normal pressure feedback from waLBerla, so it
 is a diagnostic and does not guarantee balanced normal momentum transfer.
-The default and long runs retain the original 7.6 reference.
+The numbers in this section and the plots made before 31 December 2026 used the
+earlier start file and force. Their default and long runs had the 7.6 reference.
 Run `./compare_pressure.py` after all three runs to plot their 50-step
 windows together in output/pressure-comparison.png.
 
