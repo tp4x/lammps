@@ -2,7 +2,7 @@ name: Coupled equilibrium validation
 
 on:
   push:
-    branches: [multixscale]
+    branches: [multixscale, feature/swinger-walberla-lammps]
   workflow_dispatch:
 
 permissions:
@@ -39,6 +39,10 @@ jobs:
           bash examples/OBMD/run.sh equilibrium
           bash examples/MDLBM/run.sh equilibrium
           bash examples/MDLBM/run.sh ultrasound
+          bash examples/SWINGER-OBMD/run.sh equilibrium
+          bash examples/SWINGER-OBMD/run.sh td-update
+          bash examples/triple-scale/run.sh equilibrium
+          bash examples/triple-scale/run.sh td-update
       - name: Collect EasyBuild logs on failure
         if: failure()
         run: |
@@ -52,4 +56,6 @@ jobs:
           path: |
             examples/OBMD/output/
             examples/MDLBM/output/
+            examples/SWINGER-OBMD/output/
+            examples/triple-scale/output/
             ${{ runner.temp }}/eb-dump/

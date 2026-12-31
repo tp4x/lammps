@@ -27,6 +27,11 @@
      seed         RNG seed
      oxygen_type  atom type of central atom
      tdforce      TD force table file (X_dist F)
+     tdupdate     f_ID[N] C_td start end smooth: correct the TD force during the run with
+                  every new density profile of fix ave/chunk ID (column N), see update_td_force.
+                  Starts from the tdforce file, or from zero force without tdforce
+     tdwrite      write the final TD force to this file at the end of the run, to start
+                  another simulation from it with tdforce. Without it nothing is written
      cg           BCG-BCG conservative force: dpd (default) or lj (MARTINI)
      a_dpd        BCG-BCG conservative strength (kcal/mol/A), F = a*(1-r/rc_dpd)
      gamma_dpd    BCG-BCG friction (kcal*fs/(mol*A^2)), omega = 1/r
@@ -78,6 +83,7 @@ class FixSwinger : public Fix {
   void setup_pre_force(int) override;
   void setup(int) override;
   void post_force(int) override;
+  void post_run() override;
 
   // per-atom data management
   void grow_arrays(int) override;
@@ -156,6 +162,17 @@ class FixSwinger : public Fix {
   std::string td_file;
   std::vector<double> td_x, td_f;
 
+  // correction of the TD force during the run, keywords tdupdate and tdwrite
+  std::string td_dens_id;         // ID of the fix ave/chunk with the density, empty = no updates
+  class Fix *td_dens = nullptr;   // this fix
+  int td_dens_col = 0;            // its column with the density
+  double C_td = 0.0;              // strength of one correction
+  double td_start = 0.0;          // the force is corrected between these distances from x_ATc
+  double td_end = 0.0;
+  double td_smooth = 0.0;         // width of the Gaussian that smooths the density
+  bigint td_last = -1;            // step of the last density profile that was used
+  std::string td_write;           // file for the final force, empty = none
+
   struct MolInfo {
     tagint mol_id;
     tagint prev_cid;   // ID before rebuild, 0 = free
@@ -183,6 +200,7 @@ class FixSwinger : public Fix {
   double mol_dist2(const double *a, const double *b) const;
 
   void compute_cluster_weights();
+  void update_td_force(bigint);
   void apply_td_force();
   void apply_cg_forces();
   void apply_intrabundle_at_thermostat();

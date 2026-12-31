@@ -15,6 +15,7 @@
 
 #include "fix_swinger.h"
 
+#include "arg_info.h"
 #include "atom.h"
 #include "comm.h"
 #include "domain.h"
@@ -148,6 +149,24 @@ FixSwinger::FixSwinger(LAMMPS *lmp, int narg, char **arg)
     } else if (strcmp(arg[iarg], "tdforce") == 0) {
       if (iarg + 2 > narg) error->all(FLERR, "Illegal fix swinger tdforce");
       td_file = arg[iarg+1];
+      iarg += 2;
+    } else if (strcmp(arg[iarg], "tdupdate") == 0) {
+      if (iarg + 6 > narg) error->all(FLERR, "Illegal fix swinger tdupdate");
+      ArgInfo density(arg[iarg+1], ArgInfo::FIX);
+      if (density.get_type() != ArgInfo::FIX || density.get_dim() != 1)
+        error->all(FLERR, "fix swinger tdupdate requires a density f_ID[N], not {}", arg[iarg+1]);
+      td_dens_id  = density.get_name();
+      td_dens_col = density.get_index1();
+      C_td      = utils::numeric(FLERR, arg[iarg+2], false, lmp);
+      td_start  = utils::numeric(FLERR, arg[iarg+3], false, lmp);
+      td_end    = utils::numeric(FLERR, arg[iarg+4], false, lmp);
+      td_smooth = utils::numeric(FLERR, arg[iarg+5], false, lmp);
+      if (td_start <= 0.0 || td_end <= td_start || td_smooth <= 0.0)
+        error->all(FLERR, "fix swinger tdupdate requires 0 < start < end and smooth > 0");
+      iarg += 6;
+    } else if (strcmp(arg[iarg], "tdwrite") == 0) {
+      if (iarg + 2 > narg) error->all(FLERR, "Illegal fix swinger tdwrite");
+      td_write = arg[iarg+1];
       iarg += 2;
     } else if (strcmp(arg[iarg], "cg") == 0) {
       if (iarg + 2 > narg) error->all(FLERR, "Illegal fix swinger cg");
@@ -307,7 +326,28 @@ void FixSwinger::init()
     }
   }
 
-  if (!td_file.empty()) {
+  if (!td_dens_id.empty()) {
+    td_dens = modify->get_fix_by_id(td_dens_id);
+    if (!td_dens || strcmp(td_dens->style, "ave/chunk") != 0)
+      error->all(FLERR, "fix swinger tdupdate requires fix ave/chunk with ID {}", td_dens_id);
+    // columns: 1 = x, 2 = number of atoms, 3 = first averaged quantity
+    if (td_dens_col < 3 || td_dens_col > td_dens->size_array_cols)
+      error->all(FLERR, "fix swinger tdupdate: fix {} has no density in column {}", td_dens_id,
+                 td_dens_col);
+    if (td_last < 0) td_last = update->ntimestep;
+
+    // without a tdforce file start with zero force
+    if (td_file.empty() && td_x.empty()) {
+      int npoints = 1000;
+      for (int k = 0; k < npoints; k++) {
+        td_x.push_back(td_end * k / (npoints - 1));
+        td_f.push_back(0.0);
+      }
+    }
+  }
+
+  // with tdupdate the file is only read once, a second run continues with the corrected force
+  if (!td_file.empty() && (td_x.empty() || td_dens_id.empty())) {
     td_x.clear();
     td_f.clear();
     std::ifstream ifs(td_file);
@@ -1015,6 +1055,82 @@ void FixSwinger::compute_cluster_weights()
 
 }
 
+/* ----------------------------------------------------------------------
+   correct the TD force with a new density profile:
+     F_new(r) = F_old(r) - C_td * d(rho/rho_AT)/dr   with r = |x - x_ATc|
+   Where the density has a peak, this pushes bundles away from it.
+   laststep = last step that is complete. The density is read directly from the memory
+   of fix ave/chunk, which has a new profile after every multiple of its Nfreq.
+------------------------------------------------------------------------- */
+
+void FixSwinger::update_td_force(bigint laststep)
+{
+  bigint nfreq = td_dens->global_freq;
+  bigint finished = laststep / nfreq * nfreq;
+  if (finished <= td_last) return;
+  td_last = finished;
+
+  // density in each bin and its distance from the center, average density of the AT zone
+  int nbins = td_dens->size_array_rows;
+  std::vector<double> r(nbins), rho(nbins);
+  double rho_AT = 0.0, r_max = 0.0;
+  int n_AT = 0;
+  for (int i = 0; i < nbins; i++) {
+    r[i]   = fabs(td_dens->compute_array(i, 0) - x_ATc);
+    rho[i] = td_dens->compute_array(i, td_dens_col - 1);
+    r_max  = std::max(r_max, r[i]);
+    if (r[i] < td_start) {
+      rho_AT += rho[i];
+      n_AT++;
+    }
+  }
+  if (n_AT == 0 || r_max < td_end)
+    error->all(FLERR, "fix swinger tdupdate: the bins of fix {} do not cover the TD region. "
+               "Use compute chunk/atom bin/1d x with units box", td_dens_id);
+  if (rho_AT <= 0.0) return;    // fix ave/chunk has no complete profile yet
+  rho_AT /= n_AT;
+
+  // relative density at distance d: Gaussian average over the bins on both sides of the center
+  auto density = [&](double d) {
+    double sum = 0.0, norm = 0.0;
+    for (int i = 0; i < nbins; i++) {
+      double u = (r[i] - d) / td_smooth;
+      double g = exp(-0.5 * u * u);
+      sum  += g * rho[i];
+      norm += g;
+    }
+    return sum / norm / rho_AT;
+  };
+
+  double h = 0.1 * td_smooth;
+  for (int k = 0; k < (int) td_x.size(); k++) {
+    double d = td_x[k];
+    if (d <= td_start || d >= td_end) continue;
+    double slope = (density(d + h) - density(d - h)) / (2.0 * h);
+    // the correction goes smoothly to zero at both ends of the region
+    double s = std::min(1.0, std::min(d - td_start, td_end - d) / td_smooth);
+    td_f[k] -= C_td * slope * s * s * (3.0 - 2.0 * s);
+  }
+  // make sure that all ranks use exactly the same force
+  MPI_Bcast(td_f.data(), (int) td_f.size(), MPI_DOUBLE, 0, world);
+}
+
+/* ----------------------------------------------------------------------
+   end of the run: use the last density profile, write the final TD force if requested
+------------------------------------------------------------------------- */
+
+void FixSwinger::post_run()
+{
+  if (td_dens && update->whichflag == 1) update_td_force(update->ntimestep);   // not after minimize
+
+  if (comm->me == 0 && !td_write.empty()) {
+    std::ofstream out(td_write);
+    for (int k = 0; k < (int) td_x.size(); k++)
+      out << fmt::format("{:.6f} {:.6f}\n", td_x[k], td_f[k]);
+    if (!out) error->one(FLERR, "fix swinger cannot write tdwrite file: {}", td_write);
+  }
+}
+
 /* ---------------------------------------------------------------------- */
 
 void FixSwinger::apply_td_force()
@@ -1327,6 +1443,7 @@ void FixSwinger::post_force(int /*vflag*/)
   int *mask  = atom->mask;
   int nlocal = atom->nlocal;
 
+  if (td_dens) update_td_force(update->ntimestep - 1);
   apply_cg_forces();
   if (!at_dpd_all) apply_intrabundle_at_thermostat();
 
