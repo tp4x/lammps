@@ -94,15 +94,19 @@ FixWLBLMP::FixWLBLMP(LAMMPS *lmp, int narg, char **arg) :
     error->all(FLERR, "Fix wlblmp requires positive coupling interval, spacing and density");
 
   parse_blocks(narg - 9, &arg[9]);
-  // Use the same interface closure during equilibration and piston driving.
-  if (ultrasound_coupling) {
-    if (gpu_backend || flow_mode == "shear")
+  // The wider left velocity correction is specific to the piston configuration.
+  if (ultrasound_coupling || equilibrium_coupling) {
+    if (equilibrium_coupling && (gpu_backend || flow_mode != "EQ"))
+      error->all(FLERR, "Fix wlblmp coupling equilibrium requires CPU mode EQ");
+    if (ultrasound_coupling && (gpu_backend || flow_mode == "shear"))
       error->all(FLERR, "Fix wlblmp coupling ultrasound requires CPU mode EQ or US");
     coupling.post_stream = coupling.second_order = true;
-    coupling.tapered = coupling.wide_left = true;
+    coupling.tapered = true;
+    coupling.wide_left = ultrasound_coupling;
     coupling.onsite_inlet = coupling.extrapolate_right = true;
   }
-  impose_normal_flux = ultrasound_coupling || std::getenv("MULTIXSCALE_IMPOSE_NORMAL_FLUX");
+  impose_normal_flux = equilibrium_coupling || ultrasound_coupling ||
+      std::getenv("MULTIXSCALE_IMPOSE_NORMAL_FLUX");
   taper_left_md = ultrasound_coupling || std::getenv("MULTIXSCALE_TAPER_LEFT_MD_RELAXATION");
   if (nevery <= 0 || !std::isfinite(dx) || dx <= 0.0 ||
       !std::isfinite(lbm_density) || lbm_density <= 0.0 ||
@@ -139,8 +143,8 @@ FixWLBLMP::FixWLBLMP(LAMMPS *lmp, int narg, char **arg) :
     relaxation = continuum;
     continuum_relaxation = true;
   }
-  if (ultrasound_coupling) {
-    if (relaxation) error->all(FLERR, "Ultrasound coupling already selects paired relaxation");
+  if (ultrasound_coupling || equilibrium_coupling) {
+    if (relaxation) error->all(FLERR, "Fix wlblmp coupling already enables paired relaxation");
     paired_face_relaxation = true;
     velocity_relaxation = 1.0;
   } else if (const char *paired = std::getenv("MULTIXSCALE_PAIRED_FACE_RELAXATION")) {
@@ -567,7 +571,7 @@ void FixWLBLMP::setup(int /*vflag*/)
     for (int side : {0, 1})
       for (int component : {1, 2})
         previous_layer_momentum[side][component] = layer_momentum(side, component);
-  modify->addstep_compute_all(update->ntimestep + nevery);
+  modify->addstep_compute_all(update->ntimestep + (average_flux ? 1 : nevery));
 }
 
 int FixWLBLMP::modify_param(int narg, char **arg)
@@ -661,7 +665,8 @@ bool FixWLBLMP::velocity_relaxation_active() const
   return velocity_relaxation > 0.0 &&
       (flow_mode == "US" || (flow_mode == "shear" && shear_normal_relaxation) ||
        (flow_mode == "EQ" && paired_face_relaxation &&
-        (ultrasound_coupling || std::getenv("MULTIXSCALE_EQ_PAIRED_RELAXATION"))));
+        (equilibrium_coupling || ultrasound_coupling ||
+         std::getenv("MULTIXSCALE_EQ_PAIRED_RELAXATION"))));
 }
 
 void FixWLBLMP::end_of_step()
@@ -687,8 +692,8 @@ void FixWLBLMP::end_of_step()
     if (std::getenv("MULTIXSCALE_TRACE_SHEAR_BUDGET")) trace_shear_storage("end");
     output();
   }
-  // Keep the existing compute scheduling for the stress sampler.
-  modify->addstep_compute_all(update->ntimestep + nevery);
+  // Request the per-atom virial on every step used for the slab averages.
+  modify->addstep_compute_all(update->ntimestep + (average_flux ? 1 : nevery));
 }
 
 void FixWLBLMP::sample_relaxation_velocity(int component)
@@ -1103,6 +1108,8 @@ void FixWLBLMP::post_force(int vflag)
       (!use_streamed_flux || shear_budget == ShearBudget::Off || impose_streamed_flux))
     error->all(FLERR, "Shear budget trace requires the streamed shear impulse budget");
 
+  if (average_flux || step % nevery == 0) sample_md_slabs();
+
   const bool write_vtk = vtk_output && (
       (step == 0) ||
       (step <= 20 * nevery && step % nevery == 0) ||
@@ -1294,9 +1301,16 @@ void FixWLBLMP::parse_blocks(int narg, char **arg)
 }
 
 else if (strcmp(arg[iarg], "coupling") == 0) {
-    if (iarg + 1 >= narg || strcmp(arg[iarg + 1], "ultrasound") != 0)
-      error->all(FLERR, "Fix wlblmp coupling expects ultrasound");
-    ultrasound_coupling = true;
+    if (iarg + 1 >= narg) error->all(FLERR, "Missing coupling mode for fix wlblmp");
+    equilibrium_coupling = strcmp(arg[iarg + 1], "equilibrium") == 0;
+    ultrasound_coupling = strcmp(arg[iarg + 1], "ultrasound") == 0;
+    if (!equilibrium_coupling && !ultrasound_coupling)
+      error->all(FLERR, "Fix wlblmp coupling expects ultrasound or equilibrium");
+    iarg += 2;
+}
+else if (strcmp(arg[iarg], "average_flux") == 0) {
+    if (iarg + 1 >= narg) error->all(FLERR, "Missing average_flux value for fix wlblmp");
+    average_flux = utils::logical(FLERR, arg[iarg + 1], false, lmp);
     iarg += 2;
 }
 else if (strcmp(arg[iarg], "backend") == 0) {
@@ -1666,46 +1680,51 @@ std::array<double,4> FixWLBLMP::compute_md_density_momentum_region(
   return r;
 }
 
+// Accumulate on each rank before reducing once per lattice update.
+void FixWLBLMP::sample_md_slabs()
+{
+  ++flux_samples;
+  Region *slabs[2] = {leftMDS_reg, rightMDS_reg};
+  const int icompute = modify->find_compute("peratom");
+  if (icompute < 0)
+    error->all(FLERR, "Fix wlblmp requires: compute peratom all stress/atom NULL");
+  auto *cstress = modify->compute[icompute];
+  if (!cstress->peratom_flag || cstress->size_peratom_cols < 6)
+    error->all(FLERR, "Compute peratom must provide 6 per-atom stress components");
+  if (cstress->invoked_peratom != update->ntimestep) {
+    cstress->compute_peratom();
+    cstress->invoked_flag |= Compute::INVOKED_PERATOM;
+  }
+  for (int i = 0; i < atom->nlocal; ++i) {
+    if (!(atom->mask[i] & groupbit)) continue;
+    const auto *x = atom->x[i];
+    const double mass = atom->rmass ? atom->rmass[i] : atom->mass[atom->type[i]];
+    for (int side = 0; side < 2; ++side) {
+      const auto *slab = slabs[side];
+      if (x[0] < slab->extent_xlo || x[0] >= slab->extent_xhi ||
+          x[1] < slab->extent_ylo || x[1] >= slab->extent_yhi ||
+          x[2] < slab->extent_zlo || x[2] >= slab->extent_zhi) continue;
+      const int offset = 11 * side;
+      for (int k = 0; k < 6; ++k) slab_sums[offset+k] += cstress->array_atom[i][k];
+      slab_sums[offset+6] += mass;
+      for (int k = 0; k < 3; ++k) slab_sums[offset+7+k] += mass * atom->v[i][k];
+      slab_sums[offset+10] += 1.0;
+    }
+  }
+}
+
+/* ---------------------------------------------------------------------- */
+
 void FixWLBLMP::interface_flux_planes(const std::array<double, 3> *left_flux,
                                         const std::array<double, 3> *right_flux,
                                         bool share_normal_flux)
 {
-  std::array<double,22> sampled{};
   Region *slabs[2] = {leftMDS_reg, rightMDS_reg};
-  {
-
-    // multixscale: sample both MD slabs together. Third/fourth kinetic moments are not used
-    // by the active bridge closure; retain correctly sized API placeholders below.
-    const int icompute = modify->find_compute("peratom");
-    if (icompute < 0)
-      error->all(FLERR, "Fix wlblmp requires: compute peratom all stress/atom NULL");
-    auto *cstress = modify->compute[icompute];
-    if (!cstress->peratom_flag || cstress->size_peratom_cols < 6)
-      error->all(FLERR, "Compute peratom must provide 6 per-atom stress components");
-    if (cstress->invoked_peratom != update->ntimestep) {
-      cstress->compute_peratom();
-      cstress->invoked_flag |= Compute::INVOKED_PERATOM;
-    }
-    for (int i = 0; i < atom->nlocal; ++i) {
-      if (!(atom->mask[i] & groupbit)) continue;
-      const auto *x = atom->x[i];
-      const double mass = atom->rmass ? atom->rmass[i] : atom->mass[atom->type[i]];
-      for (int side = 0; side < 2; ++side) {
-        const auto *slab = slabs[side];
-        if (x[0] < slab->extent_xlo || x[0] >= slab->extent_xhi ||
-            x[1] < slab->extent_ylo || x[1] >= slab->extent_yhi ||
-            x[2] < slab->extent_zlo || x[2] >= slab->extent_zhi) continue;
-        const int offset = 11 * side;
-        for (int k = 0; k < 6; ++k) sampled[offset+k] += cstress->array_atom[i][k];
-        sampled[offset+6] += mass;
-        for (int k = 0; k < 3; ++k) sampled[offset+7+k] += mass * atom->v[i][k];
-        sampled[offset+10] += 1.0;
-      }
-    }
-    {
-      MPI_Allreduce(MPI_IN_PLACE, sampled.data(), 22, MPI_DOUBLE, MPI_SUM, world);
-    }
-  }
+  std::array<double, 22> sampled{};
+  MPI_Allreduce(slab_sums.data(), sampled.data(), 22, MPI_DOUBLE, MPI_SUM, world);
+  for (auto &value : sampled) value /= flux_samples;
+  slab_sums.fill(0.0);
+  flux_samples = 0;
   std::array<double,4> md_rho_mom_L{}, md_rho_mom_R{};
   std::array<double,4> *rho_mom[2] = {&md_rho_mom_L, &md_rho_mom_R};
   std::vector<double> *flux[2] = {&md_flux_L, &md_flux_R};

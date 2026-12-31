@@ -78,7 +78,14 @@ FixSwingerObmd::FixSwingerObmd(LAMMPS *lmp, int narg, char **arg) :
       if (iarg + n >= narg) error->all(FLERR, "Illegal fix swinger/obmd {}", arg[iarg]);
     };
     if (strcmp(arg[iarg], "pxx") == 0) {
-      need(1); pxx = utils::numeric(FLERR, arg[iarg+1], false, lmp); iarg += 2;
+      need(1);
+      pxx = utils::numeric(FLERR, arg[iarg + 1], false, lmp);
+      if (pxx < 0.0) error->all(FLERR, "Fix swinger/obmd requires nonnegative pxx");
+      iarg += 2;
+    } else if (strcmp(arg[iarg], "wlblmp") == 0) {
+      need(1);
+      lb_id = arg[iarg + 1];
+      iarg += 2;
     } else if (strcmp(arg[iarg], "alpha") == 0) {
       need(1); alpha = utils::numeric(FLERR, arg[iarg+1], false, lmp); iarg += 2;
     } else if (strcmp(arg[iarg], "tau") == 0) {
@@ -115,8 +122,10 @@ FixSwingerObmd::FixSwingerObmd(LAMMPS *lmp, int narg, char **arg) :
     }
   }
 
-  if (pxx < 0.0 || alpha <= 0.0 || tau <= 0.0 || nbuf <= 0.0 || buffer <= 0.0)
-    error->all(FLERR, "fix swinger/obmd requires pxx >= 0 and alpha, tau, nbuf, buffer > 0");
+  if ((pxx < 0.0) == lb_id.empty())
+    error->all(FLERR, "Fix swinger/obmd requires either pxx or wlblmp");
+  if (alpha <= 0.0 || tau <= 0.0 || nbuf <= 0.0 || buffer <= 0.0)
+    error->all(FLERR, "fix swinger/obmd requires alpha, tau, nbuf, buffer > 0");
   if (gfac < 0.0 || gfac > 1.0) error->all(FLERR, "fix swinger/obmd requires 0 <= gfac <= 1");
   if (nfreq < 1 || maxattempt < 1 || nattempt < 1 || seed_obmd <= 0 || rebundle_every < 0)
     error->all(FLERR, "fix swinger/obmd: nfreq, maxattempt, nattempt, seed must be > 0");
@@ -164,6 +173,19 @@ int FixSwingerObmd::setmask()
 void FixSwingerObmd::init()
 {
   FixSwinger::init();
+
+  // As in fix obmd, use the most recent stress until the next lattice update.
+  pressure_left = pressure_right = &pxx;
+  if (!lb_id.empty()) {
+    auto *lb = modify->get_fix_by_id(lb_id);
+    if (!lb || strcmp(lb->style, "wlblmp") != 0)
+      error->all(FLERR, "Fix swinger/obmd requires fix wlblmp with ID {}", lb_id);
+    int dim = 0;
+    pressure_left = static_cast<double *>(lb->extract("pxxL_to_obmd", dim));
+    pressure_right = static_cast<double *>(lb->extract("pxxR_to_obmd", dim));
+    if (!pressure_left || !pressure_right)
+      error->all(FLERR, "Cannot extract normal stresses from fix wlblmp");
+  }
 
   if (domain->xperiodic || !domain->yperiodic || !domain->zperiodic)
     error->all(FLERR, "fix swinger/obmd requires boundary f p p");
@@ -541,8 +563,8 @@ void FixSwingerObmd::post_force(int vflag)
 
   double area = domain->yprd * domain->zprd;
   double dt = update->dt;
-  double fl[3] = {pxx * area, 0.0, 0.0};
-  double fr[3] = {-pxx * area, 0.0, 0.0};
+  double fl[3] = {*pressure_left * area, 0.0, 0.0};
+  double fr[3] = {-*pressure_right * area, 0.0, 0.0};
 
   // momentum of deleted atoms returned once, summed over ranks
   if (impulse_pending) {

@@ -73,6 +73,11 @@ std::vector<double> compute_md_stress_region(
   std::string flow_mode;
   LBWalberlaBase::CouplingOptions coupling;
   bool ultrasound_coupling = false;
+  bool equilibrium_coupling = false;
+  bool average_flux = false;
+  int flux_samples = 0;
+  std::array<double, 22> slab_sums{};
+  void sample_md_slabs();
   bool impose_normal_flux = false;
   bool taper_left_md = false;
   bool schedule_shear_walls = false;

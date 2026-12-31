@@ -14,11 +14,12 @@
 /* SWINGER + AdResS with open boundaries (OBMD) along x; units lj, boundary f p p.
 
    fix ID group swinger/obmd N x_ATc x_ATwB x_HY x_CG [swinger keywords ...] &
-       obmd pxx P alpha A tau T nbuf NB buffer B mol TEMPLATE shake FIXID [keyword value ...]
+       obmd (pxx P | wlblmp ID) alpha A tau T nbuf NB buffer B mol TEMPLATE shake FIXID [keyword value ...]
 
    swinger part: as fix swinger
    obmd keywords:
      pxx          normal pressure on the buffers
+     wlblmp       use left and right normal pressures from fix wlblmp instead of pxx
      alpha        buffer target = alpha * nbuf bundles
      tau          relaxation time of the buffer bundle count
      nbuf         reference bundle count per buffer
@@ -52,6 +53,8 @@ FixStyle(swinger/obmd, FixSwingerObmd)
 
 #include "fix_swinger.h"
 
+#include <string>
+
 namespace LAMMPS_NS {
 
 class FixSwingerObmd : public FixSwinger {
@@ -69,6 +72,8 @@ class FixSwingerObmd : public FixSwinger {
 
  private:
   double pxx, alpha, tau, nbuf, buffer, gfac;
+  std::string lb_id;
+  const double *pressure_left = nullptr, *pressure_right = nullptr;
   int nfreq, nattempt, maxattempt, seed_obmd, rebundle_every;
   bool tdsub;                  // cancel net TD force on buffers
   double etarget, ds0;
