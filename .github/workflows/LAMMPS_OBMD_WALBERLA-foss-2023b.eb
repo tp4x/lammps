@@ -76,7 +76,7 @@ if ARCH == 'x86_64':
 # which is claimed to be faster in pure MPI calculations
 # configopts  = "-DKokkos_ENABLE_SERIAL=yes "
 
-parallel = 8
+parallel = 4
 runtest = False
 
 
@@ -92,12 +92,9 @@ general_packages = [
     'DPD-BASIC',
     'MOLECULE',
     'RIGID',
-    'EXTRA-DUMP',
-    'EXTRA-MOLECULE',
-    # EasyBuild also runs examples/msst/in.msst for accelerator sanity checks.
-    'SHOCK',
     'OBMD',
-    'MDLBM'
+    'MDLBM',
+    'SWINGER-OBMD'
 ]
 
 configopts = (
