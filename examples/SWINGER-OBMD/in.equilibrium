@@ -1,0 +1,89 @@
+# Water at rest: atomistic SPC in the middle, coarse-grained DPD outside.
+# Short validation test. It starts from an equilibrated configuration. The seeds
+# are fixed, so the profiles must repeat those of the stored reference run.
+#
+#   x = -26.47       -15.2       -7.9  -5.05   0   5.05  7.9        15.2      26.47
+#       |   buffer     |   DPD    |hybrid| atomistic |hybrid|   DPD    |  buffer  |
+#
+# One DPD particle is a bundle of 4 SPC waters. The left and right buffers are
+# open: bundles leave and enter, and a constant pressure acts on them.
+#
+# LJ units based on the SPC oxygen: length 3.166 A, energy 0.1553 kcal/mol,
+# mass 15.9994 g/mol. Then 1 time = 1.571 ps and 298 K is a temperature of 3.813.
+
+variable        steps   index 1000       # length of the run, 1 ps
+
+units           lj
+atom_style      full                     # molecules with charges
+boundary        f p p                    # open in x, periodic in y and z
+newton          on
+comm_modify     vel yes                  # DPD needs the velocities of ghost atoms
+
+# ---------- Water: positions, velocities and bundles of an equilibrated run ----------
+
+read_data       equilibrium.data extra/bond/per/atom 2 extra/angle/per/atom 1 &
+                extra/special/per/atom 2
+molecule        bundle bundle.mol                # 4 waters, inserted in the buffers
+
+# Number the bundles: the first 11004 atoms are 917 bundles of 12 atoms. The rest
+# is free water with bundle number 0.
+fix             1 all property/atom d_bundle
+variable        bundle atom (id<=11004)*ceil(id/12)
+set             group all d_bundle v_bundle
+
+# ---------- Interactions ----------
+
+# SPC water with reaction-field electrostatics (dielectric constant 80).
+# Columns: epsilon, sigma, cutoff, radius below which the force is capped.
+pair_style      spc 2.843 80.0
+pair_coeff      1 1 1.0 1.0 2.843 0.537
+pair_coeff      1 2 0.0 1.0 2.843 0.253
+pair_coeff      2 2 0.0 1.0 2.843 0.442
+special_bonds   lj/coul 0.0 0.0 0.0      # none inside a molecule
+
+# Bonds and angles are kept rigid by fix 3. Only their lengths matter.
+bond_style      harmonic
+bond_coeff      1 64543.0 0.315856       # O-H, 1 A
+angle_style     harmonic
+angle_coeff     1 3219.6 109.47          # H-O-H
+
+neighbor        1.27 bin
+neigh_modify    delay 0 every 1
+timestep        0.0006365                # 1 fs, 2 fs is unstable
+
+# ---------- Resolution change and open boundaries ----------
+
+# Line 1: 4 waters per bundle, center x = 0, then distances from the center:
+#         bundling starts at 3.16, hybrid region from 5.05 to 7.9
+# Line 2: springs that hold the 4 waters of a bundle together
+# Line 3: DPD forces between bundles (repulsion a, friction gamma)
+# Line 4: DPD thermostat between atoms. Its friction makes the water about 10 times
+#         more viscous: on average about 130 in LJ units, so shear rate = stress/130
+# Line 5: thermodynamic force, keeps the density uniform across the hybrid region
+# Line 6: normal pressure and width of the buffers. nbuf is the bundle count of
+#         a buffer at bulk density. Bundles are inserted below alpha*nbuf
+# Line 7: inserted molecule, its rigid bonds (fix 3), and the search for a place
+fix             2 all swinger/obmd 4 0.0 3.1586 5.0537 7.8964 &
+                rskin 1.2634 kspring 154.26 r0 0.94757 rmax 3.7903 bcut1 1.2318 bcut2 1.7372 &
+                a_dpd 74.367 gamma_dpd 8.2566 T_dpd 3.8132 rc_dpd 2.2581 cut_dpd 2.2557 &
+                gamma_at 0.098194 rc_at_dpd 4.1061 at_dpd all oxygen_type 1 bundles bundle seed 7459 &
+                tdforce td_force_lj.dat &
+                obmd pxx 10.0 buffer 11.29 nbuf 260 alpha 0.7 tau 0.02 &
+                mol bundle shake 3 usher 51.68 0.5 40 nfreq 10 rebundle 150 seed 4321
+
+# Rigid SPC molecules. This fix must come after all fixes that add forces.
+fix             3 all shake 1e-4 20 0 b 1 a 1 mol bundle
+fix             4 all nve
+
+# ---------- Run ----------
+
+# Output: step, atoms, temperature, bundles inserted, deleted, in the left and in
+# the right buffer
+compute_modify  thermo_temp dynamic/dof yes
+thermo_style    custom step atoms temp f_2[1] f_2[2] f_2[3] f_2[4]
+thermo          200
+
+# Profiles along x every 0.1 ps: position, atoms, mass density and temperature
+compute         1 all chunk/atom bin/1d x lower 0.25 units box
+fix             5 all ave/chunk 10 10 100 1 density/mass temp adof 2 file profile.dat
+run             ${steps}
