@@ -10,8 +10,6 @@ permissions:
 
 jobs:
   build-and-validate:
-    # Run this push once. Subsequent pushes can use workflow_dispatch.
-    if: github.event_name == 'workflow_dispatch' || github.event.head_commit.message == 'Run EESSI coupled equilibrium validation on x86 and arm'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
